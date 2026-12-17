@@ -66,3 +66,7 @@ Arrête le widget et supprime le raccourci de démarrage.
 ## Note sur la mesure
 
 Le pourcentage affiché est celui de NVML (`utilization.gpu`, identique à `nvidia-smi`) : la part du temps pendant laquelle au moins un kernel s'exécute sur le GPU. Le Gestionnaire des tâches calcule le sien à partir des moteurs WDDM (3D, Copy, Compute, etc.) : les deux valeurs sont proches mais peuvent différer, notamment sur des charges CUDA.
+
+## Licence
+
+Distribué sous licence MIT. Voir [LICENSE](LICENSE).
