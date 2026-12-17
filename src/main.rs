@@ -20,8 +20,8 @@ use windows::{
         },
         Graphics::Gdi::{
             BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromPoint,
-            MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY,
-            PAINTSTRUCT,
+            MonitorFromRect, ScreenToClient, MONITORINFO, MONITOR_DEFAULTTONULL,
+            MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT,
         },
         System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
         UI::{
@@ -29,17 +29,18 @@ use windows::{
                 GetDpiForWindow, SetProcessDpiAwarenessContext,
                 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
             },
+            Controls::WM_MOUSELEAVE,
             Input::KeyboardAndMouse::{
-                RegisterHotKey, TrackMouseEvent, UnregisterHotKey, HOT_KEY_MODIFIERS,
-                MOD_NOREPEAT, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT,
+                RegisterHotKey, ReleaseCapture, SetCapture, TrackMouseEvent, UnregisterHotKey,
+                HOT_KEY_MODIFIERS, MOD_NOREPEAT, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT,
             },
             WindowsAndMessaging::*,
         },
     },
 };
 
-const WIDTH_DIP: f32 = 210.0;
-const HEIGHT_DIP: f32 = 64.0;
+const WIDTH_DIP: f32 = render::TILE_WIDTH;
+const HEIGHT_DIP: f32 = render::TILE_HEIGHT;
 const MARGIN_DIP: f32 = 16.0;
 const HISTORY_LEN: usize = 60;
 const TIMER_SAMPLE: usize = 1;
@@ -60,6 +61,8 @@ struct State {
     alert: TempAlert,
     hotkey_ok: bool,
     hovering: bool,
+    pin_hot: bool,
+    pin_pressed: bool,
     dark: bool,
     acrylic: bool,
 }
@@ -87,6 +90,10 @@ fn log_line(message: &str) {
         return;
     };
     path.set_file_name("gpu-widget.log");
+    // Au-delà de 1 Mo, l'ancien journal devient gpu-widget.log.old.
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 1_048_576) {
+        let _ = std::fs::rename(&path, path.with_extension("log.old"));
+    }
     let seconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -147,6 +154,8 @@ unsafe fn run() -> Result<()> {
         alert: TempAlert::Normal,
         hotkey_ok: false,
         hovering: false,
+        pin_hot: false,
+        pin_pressed: false,
         dark,
         acrylic,
         cfg,
@@ -188,8 +197,22 @@ unsafe fn state_of<'a>(hwnd: HWND) -> Option<&'a mut State> {
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
-        // Toute la tuile se comporte comme une barre de titre : déplacement natif.
-        WM_NCHITTEST => return LRESULT(HTCAPTION as isize),
+        // L'épingle est un bouton (zone client) ; le reste de la tuile se comporte
+        // comme une barre de titre : déplacement natif.
+        WM_NCHITTEST => {
+            let point = POINT {
+                x: lparam.0 as i16 as i32,
+                y: (lparam.0 >> 16) as i16 as i32,
+            };
+            let hit = if on_pin(hwnd, point) { HTCLIENT } else { HTCAPTION };
+            return LRESULT(hit as isize);
+        }
+        WM_SETCURSOR if (lparam.0 & 0xFFFF) as u32 == HTCLIENT => {
+            if let Ok(hand) = LoadCursorW(None, IDC_HAND) {
+                SetCursor(hand);
+            }
+            return LRESULT(1);
+        }
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_ERASEBKGND => return LRESULT(1),
         _ => {}
@@ -209,8 +232,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             };
             show_menu(hwnd, x, y);
         }
-        WM_NCMOUSEMOVE => set_hover(hwnd, true),
-        WM_NCMOUSELEAVE => set_hover(hwnd, false),
+        WM_MOUSEMOVE | WM_NCMOUSEMOVE | WM_MOUSELEAVE | WM_NCMOUSELEAVE => update_hover(hwnd),
+        WM_LBUTTONDOWN => press_pin(hwnd),
+        WM_LBUTTONUP => release_pin(hwnd, lparam),
+        WM_CAPTURECHANGED => {
+            if let Some(s) = state_of(hwnd) {
+                if std::mem::take(&mut s.pin_pressed) {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+        }
         WM_WINDOWPOSCHANGING => {
             keep_at_bottom(hwnd, lparam);
             return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -268,6 +299,8 @@ unsafe fn paint(hwnd: HWND) {
             alert: s.alert,
             front: s.cfg.layer == Layer::Front,
             hovering: s.hovering,
+            pin_hot: s.pin_hot,
+            pin_pressed: s.pin_pressed,
             acrylic: s.acrylic,
             dark: s.dark,
         };
@@ -280,22 +313,62 @@ unsafe fn paint(hwnd: HWND) {
     let _ = EndPaint(hwnd, &ps);
 }
 
-unsafe fn set_hover(hwnd: HWND, inside: bool) {
-    let Some(s) = state_of(hwnd) else { return };
-    if s.hovering == inside {
-        return;
-    }
-    s.hovering = inside;
+/// Point écran sur le bouton épingle ?
+unsafe fn on_pin(hwnd: HWND, screen: POINT) -> bool {
+    let mut p = screen;
+    let _ = ScreenToClient(hwnd, &mut p);
+    client_on_pin(hwnd, p.x, p.y)
+}
+
+/// Point client (pixels) sur le bouton épingle ?
+unsafe fn client_on_pin(hwnd: HWND, x: i32, y: i32) -> bool {
+    let scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
+    render::pin_hit(x as f32 / scale, y as f32 / scale)
+}
+
+/// Survol de la tuile et de l'épingle, recalculé depuis la position réelle du curseur :
+/// les messages de sortie arrivent aussi quand on passe de la tuile à l'épingle.
+unsafe fn update_hover(hwnd: HWND) {
+    let mut cursor = POINT::default();
+    let _ = GetCursorPos(&mut cursor);
+    let inside = WindowFromPoint(cursor) == hwnd;
+    let pin_hot = inside && on_pin(hwnd, cursor);
     if inside {
-        // Demande un WM_NCMOUSELEAVE quand la souris quittera la tuile.
+        // Message de sortie pour la zone survolée : client (épingle) ou non-client (reste).
         let mut track = TRACKMOUSEEVENT {
             cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-            dwFlags: TME_LEAVE | TME_NONCLIENT,
+            dwFlags: if pin_hot { TME_LEAVE } else { TME_LEAVE | TME_NONCLIENT },
             hwndTrack: hwnd,
             dwHoverTime: 0,
         };
         let _ = TrackMouseEvent(&mut track);
     }
+    let Some(s) = state_of(hwnd) else { return };
+    if s.hovering != inside || s.pin_hot != pin_hot {
+        s.hovering = inside;
+        s.pin_hot = pin_hot;
+        let _ = InvalidateRect(hwnd, None, false);
+    }
+}
+
+/// Bouton gauche enfoncé sur l'épingle (seule zone client) : capture jusqu'au relâchement.
+unsafe fn press_pin(hwnd: HWND) {
+    if let Some(s) = state_of(hwnd) {
+        s.pin_pressed = true;
+    }
+    SetCapture(hwnd);
+    let _ = InvalidateRect(hwnd, None, false);
+}
+
+/// Relâché sur l'épingle : bascule premier plan / arrière-plan, comme un vrai bouton.
+unsafe fn release_pin(hwnd: HWND, lparam: LPARAM) {
+    let pressed = state_of(hwnd).is_some_and(|s| std::mem::take(&mut s.pin_pressed));
+    let _ = ReleaseCapture();
+    let (x, y) = (lparam.0 as i16 as i32, (lparam.0 >> 16) as i16 as i32);
+    if pressed && client_on_pin(hwnd, x, y) {
+        toggle_layer(hwnd);
+    }
+    update_hover(hwnd);
     let _ = InvalidateRect(hwnd, None, false);
 }
 

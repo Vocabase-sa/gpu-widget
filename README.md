@@ -8,7 +8,7 @@ Petit widget Windows écrit en Rust qui affiche en permanence l'utilisation et l
 
 - **Même chiffre que le Gestionnaire des tâches** : il lit les compteurs Windows `GPU Engine` (PDH) et retient le moteur le plus chargé (3D, Copy, Video, Compute…) de l'adaptateur suivi. Les processus lancés après le widget sont pris en compte.
 - **Température** lue via NVML (`nvml.dll`, installée avec le pilote NVIDIA). Elle passe en ambre à 75 °C et en rouge à 83 °C.
-- **Premier plan ou arrière-plan**, à basculer d'un geste : Ctrl+Alt+Shift+G, double-clic ou menu du clic droit. En arrière-plan, le widget reste sous toutes les fenêtres, comme un gadget de bureau.
+- **Premier plan ou arrière-plan**, à basculer d'un geste : clic sur l'épingle, Ctrl+Alt+Shift+G, double-clic ou menu du clic droit. En arrière-plan, le widget reste sous toutes les fenêtres, comme un gadget de bureau.
 - **Style Windows 11** : fond acrylique, coins arrondis, thème clair ou sombre suivi automatiquement (menu compris).
 - Absent de la barre des tâches et d'Alt+Tab, il ne prend jamais le focus.
 - Déplaçable à la souris. La position est mémorisée et ramenée à l'écran si les moniteurs changent.
@@ -44,11 +44,12 @@ Relancer le script met à jour une installation existante.
 | Action | Effet |
 |---|---|
 | Clic gauche maintenu | Déplacer le widget |
-| Double-clic | Basculer premier plan / arrière-plan |
+| Clic sur l'épingle (coin supérieur droit) | Basculer premier plan / arrière-plan |
+| Double-clic | Idem |
 | Ctrl+Alt+Shift+G | Idem, depuis n'importe quelle application |
 | Clic droit | Menu : Premier plan, Arrière-plan, Basculer, Lancer au démarrage de Windows, Quitter |
 
-Au premier plan, une petite épingle apparaît en haut à droite. En arrière-plan, le widget n'est visible que là où aucune fenêtre ne le recouvre.
+L'épingle est pleine au premier plan. En arrière-plan, elle n'apparaît, vide, qu'au survol du widget, qui n'est visible que là où aucune fenêtre ne le recouvre.
 
 Si le raccourci est déjà pris par une autre application, il est ignoré et le fait est noté dans `gpu-widget.log`. Le double-clic et le menu restent disponibles.
 
@@ -64,7 +65,7 @@ Le fichier `gpu-widget.ini` se trouve à côté de l'exe. Il est réécrit à ch
 | `backdrop` | `acrylic` | `acrylic` (si la transparence Windows est activée) ou `solid` |
 | `x`, `y` | coin supérieur droit | Position de la fenêtre, en pixels |
 
-Les erreurs sont consignées dans `gpu-widget.log`, à côté de l'exe.
+Les erreurs sont consignées dans `gpu-widget.log`, à côté de l'exe (renommé en `.log.old` au-delà de 1 Mo). Pour un diagnostic, lancer le widget avec la variable d'environnement `GPU_WIDGET_TRACE=1` : chaque relevé y est alors noté.
 
 ## Note sur la mesure
 

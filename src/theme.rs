@@ -41,6 +41,8 @@ pub struct Palette {
     pub graph_grid: D2D1_COLOR_F,
     pub warning: D2D1_COLOR_F,
     pub critical: D2D1_COLOR_F,
+    pub button_hover: D2D1_COLOR_F,
+    pub button_pressed: D2D1_COLOR_F,
 }
 
 /// Couleur depuis un hex 0xRRGGBB et une opacité.
@@ -65,6 +67,8 @@ const DARK: Palette = Palette {
     graph_grid: rgb(0xFFFFFF, 0.07),
     warning: rgb(0xFFB900, 1.0),
     critical: rgb(0xFF7A85, 1.0),
+    button_hover: rgb(0xFFFFFF, 0.09),
+    button_pressed: rgb(0xFFFFFF, 0.05),
 };
 
 const LIGHT: Palette = Palette {
@@ -79,6 +83,8 @@ const LIGHT: Palette = Palette {
     graph_grid: rgb(0x000000, 0.07),
     warning: rgb(0x9D5D00, 1.0),
     critical: rgb(0xC42B1C, 1.0),
+    button_hover: rgb(0x000000, 0.06),
+    button_pressed: rgb(0x000000, 0.035),
 };
 
 pub fn palette(dark: bool) -> Palette {

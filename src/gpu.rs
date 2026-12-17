@@ -30,6 +30,10 @@ use windows::{
 };
 
 const RETRY: Duration = Duration::from_secs(5);
+/// Échecs de lecture PDH consécutifs tolérés avant de rouvrir la requête.
+const MAX_FAILURES: u32 = 5;
+/// Intervalle minimal entre deux entrées de journal hors mode trace.
+const NOTE_INTERVAL: Duration = Duration::from_secs(60);
 const PDH_MORE_DATA: u32 = 0x8000_07D2;
 const PDH_FMT_NOCAP100: u32 = 0x0000_8000;
 const PDH_CSTATUS_NEW_DATA: u32 = 1;
@@ -50,6 +54,10 @@ pub struct Gpu {
     pdh_retry: Instant,
     items: Vec<u64>,
     engines: HashMap<Vec<u16>, f32>,
+    failures: u32,
+    /// Variable d'environnement GPU_WIDGET_TRACE : chaque relevé va au journal.
+    trace: bool,
+    last_note: Option<Instant>,
     nvml: Option<NvmlLib>,
     nvml_device: Option<*mut c_void>,
     nvml_retry: Instant,
@@ -89,6 +97,9 @@ impl Gpu {
             pdh_retry: Instant::now() + RETRY,
             items: Vec::new(),
             engines: HashMap::new(),
+            failures: 0,
+            trace: std::env::var_os("GPU_WIDGET_TRACE").is_some(),
+            last_note: None,
             nvml,
             nvml_device: None,
             nvml_retry: Instant::now(),
@@ -115,24 +126,56 @@ impl Gpu {
             // Le premier relevé sert de référence : valeur disponible au tour suivant.
             return None;
         }
-        let value = self.read_pdh();
-        if value.is_none() {
-            self.pdh = None;
-            self.pdh_retry = Instant::now() + RETRY;
+        match self.read_pdh() {
+            Ok((value, stats)) => {
+                self.failures = 0;
+                if self.trace {
+                    let invalid = match stats.invalid {
+                        0 => String::new(),
+                        n => format!(", {n} invalides ignorées (statut 0x{:08X})", stats.status),
+                    };
+                    crate::log_line(&format!("trace : {value:.1} % sur {} instances{invalid}", stats.instances));
+                }
+                Some(value)
+            }
+            Err(status) => {
+                self.failures += 1;
+                let failures = self.failures;
+                self.note(&format!("PDH : lecture en échec (statut 0x{status:08X}, {failures} de suite)"));
+                // Un échec isolé est toléré ; la requête n'est rouverte qu'après plusieurs.
+                if failures >= MAX_FAILURES {
+                    self.pdh = None;
+                    self.pdh_retry = Instant::now() + RETRY;
+                    self.failures = 0;
+                }
+                None
+            }
         }
-        value
     }
 
-    fn read_pdh(&mut self) -> Option<f32> {
-        let pdh = self.pdh.as_ref()?;
+    /// Journal limité à une entrée par minute (sans limite en mode trace).
+    fn note(&mut self, message: &str) {
+        let due = self.last_note.is_none_or(|t| t.elapsed() >= NOTE_INTERVAL);
+        if self.trace || due {
+            crate::log_line(message);
+            self.last_note = Some(Instant::now());
+        }
+    }
+
+    /// Utilisation du moteur le plus chargé, ou le statut PDH de l'échec.
+    fn read_pdh(&mut self) -> std::result::Result<(f32, ReadStats), u32> {
+        let Some(pdh) = self.pdh.as_ref() else {
+            return Err(0);
+        };
         let (query, counter) = (pdh.query, pdh.counter);
         let format = PDH_FMT(PDH_FMT_DOUBLE.0 | PDH_FMT_NOCAP100);
         let mut count = 0u32;
         // SAFETY: requête PDH ouverte ; le tampon (Vec<u64>, aligné sur 8) et sa taille
         // en octets sont transmis ensemble.
         unsafe {
-            if PdhCollectQueryData(query) != 0 {
-                return None;
+            let collected = PdhCollectQueryData(query);
+            if collected != 0 {
+                return Err(collected);
             }
             for _ in 0..3 {
                 let mut size = (self.items.len() * 8) as u32;
@@ -145,16 +188,16 @@ impl Gpu {
                         self.items.as_ptr().cast::<PDH_FMT_COUNTERVALUE_ITEM_W>(),
                         count as usize,
                     );
-                    return Some(busiest_engine(items, &self.luid_tag, &mut self.engines));
+                    return Ok(busiest_engine(items, &self.luid_tag, &mut self.engines));
                 }
                 if status != PDH_MORE_DATA {
-                    return None;
+                    return Err(status);
                 }
                 // Marge : de nouveaux processus peuvent apparaître entre deux appels.
                 self.items.resize((size as usize).div_ceil(8) + 64, 0);
             }
         }
-        None
+        Err(PDH_MORE_DATA)
     }
 
     fn sample_temperature(&mut self) -> Option<u32> {
@@ -228,15 +271,27 @@ impl Drop for Pdh {
     }
 }
 
+/// Bilan d'une lecture PDH, pour le mode trace.
+#[derive(Default)]
+struct ReadStats {
+    /// Instances (processus x moteur) de la carte suivie.
+    instances: u32,
+    /// Instances de la carte ignorées faute de valeur valide.
+    invalid: u32,
+    /// Dernier statut invalide rencontré.
+    status: u32,
+}
+
 /// Somme par moteur (« phys_N_eng_M ») des instances de la carte, puis maximum.
 fn busiest_engine(
     items: &[PDH_FMT_COUNTERVALUE_ITEM_W],
     luid_tag: &[u8],
     engines: &mut HashMap<Vec<u16>, f32>,
-) -> f32 {
+) -> (f32, ReadStats) {
     engines.clear();
+    let mut stats = ReadStats::default();
     for item in items {
-        if item.FmtValue.CStatus > PDH_CSTATUS_NEW_DATA || item.szName.is_null() {
+        if item.szName.is_null() {
             continue;
         }
         // SAFETY: chaîne terminée par NUL fournie par PDH, valide le temps de l'appel.
@@ -244,6 +299,12 @@ fn busiest_engine(
         let Some(luid_at) = find_ascii(name, luid_tag, 0) else {
             continue;
         };
+        stats.instances += 1;
+        if item.FmtValue.CStatus > PDH_CSTATUS_NEW_DATA {
+            stats.invalid += 1;
+            stats.status = item.FmtValue.CStatus;
+            continue;
+        }
         let Some(start) = find_ascii(name, b"phys_", luid_at) else {
             continue;
         };
@@ -254,7 +315,8 @@ fn busiest_engine(
         let value = unsafe { item.FmtValue.Anonymous.doubleValue } as f32;
         *engines.entry(name[start..end].to_vec()).or_insert(0.0) += value;
     }
-    engines.values().copied().fold(0.0, f32::max).clamp(0.0, 100.0)
+    let busiest = engines.values().copied().fold(0.0, f32::max).clamp(0.0, 100.0);
+    (busiest, stats)
 }
 
 /// Recherche ASCII insensible à la casse dans une chaîne UTF-16.

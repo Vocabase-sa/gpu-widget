@@ -33,14 +33,27 @@ const TEXT_LEFT: f32 = 84.0;
 const TEXT_RIGHT: f32 = 200.0;
 const LINE1_BASELINE: f32 = 20.5;
 const LINE2_BASELINE: f32 = 52.0;
-const PIN_BOX: D2D_RECT_F = D2D_RECT_F {
-    left: 188.0,
-    top: 10.0,
-    right: 200.0,
-    bottom: 22.0,
+/// Taille de la tuile (DIP).
+pub const TILE_WIDTH: f32 = 210.0;
+pub const TILE_HEIGHT: f32 = 64.0;
+/// Bouton épingle : fond dessiné au survol, centré sur l'ancienne position de l'icône.
+const PIN_BUTTON: D2D_RECT_F = D2D_RECT_F {
+    left: 183.0,
+    top: 5.0,
+    right: 205.0,
+    bottom: 27.0,
 };
-const PIN_GLYPH: &str = "\u{E718}";
+/// Zone de clic de l'épingle, plus large que le bouton : tout le coin supérieur droit.
+const PIN_HIT_LEFT: f32 = 176.0;
+const PIN_HIT_BOTTOM: f32 = 32.0;
+const PIN_PINNED: &str = "\u{E841}"; // PinnedFill : au premier plan
+const PIN_UNPINNED: &str = "\u{E718}"; // Pin : en arrière-plan
 const NNBSP: char = '\u{202F}';
+
+/// Le point (coordonnées client en DIP) est-il sur le bouton épingle ?
+pub fn pin_hit(x: f32, y: f32) -> bool {
+    (PIN_HIT_LEFT..=TILE_WIDTH).contains(&x) && (0.0..=PIN_HIT_BOTTOM).contains(&y)
+}
 
 /// Niveau d'alerte de température (seuils RTX 4090, hystérésis de 2 °C à la descente).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -76,6 +89,9 @@ pub struct View<'a> {
     pub alert: TempAlert,
     pub front: bool,
     pub hovering: bool,
+    /// Souris sur l'épingle, et bouton gauche enfoncé dessus.
+    pub pin_hot: bool,
+    pub pin_pressed: bool,
     pub acrylic: bool,
     pub dark: bool,
 }
@@ -137,7 +153,7 @@ impl Renderer {
                 temp: text_format(&write, &text, DWRITE_FONT_WEIGHT_MEDIUM, 12.5)?,
                 temp_bold: text_format(&write, &text, DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.5)?,
                 icon: match icons {
-                    Some(f) => Some(text_format(&write, &f, DWRITE_FONT_WEIGHT_NORMAL, 10.0)?),
+                    Some(f) => Some(text_format(&write, &f, DWRITE_FONT_WEIGHT_NORMAL, 12.0)?),
                     None => None,
                 },
             };
@@ -342,19 +358,31 @@ impl Renderer {
             (v.name, p.text_secondary)
         };
         brush.SetColor(&fade(color, k));
-        let name_width = (PIN_BOX.left - 4.0 - name_x).max(1.0);
+        let name_width = (PIN_BUTTON.left - 3.0 - name_x).max(1.0);
         self.text(rt, brush, name, &f.name, name_x, LINE1_BASELINE, name_width, Align::Leading, false)?;
 
-        // Épingle : présente au premier plan, absente en arrière-plan (sauf au survol)
-        let pin_alpha = match (v.front, v.hovering) {
-            (true, false) => 0.45,
-            (true, true) => 0.75,
-            (false, true) => 0.35,
-            (false, false) => 0.0,
-        };
-        if let (Some(icon), true) = (&f.icon, pin_alpha > 0.0) {
-            brush.SetColor(&with_alpha(p.text_tertiary, pin_alpha));
-            self.pin(rt, brush, icon)?;
+        // Épingle cliquable : pleine au premier plan ; en arrière-plan, vide et
+        // visible seulement au survol de la tuile.
+        if v.front || v.hovering {
+            if v.pin_hot {
+                let button = D2D1_ROUNDED_RECT {
+                    rect: PIN_BUTTON,
+                    radiusX: 4.0,
+                    radiusY: 4.0,
+                };
+                brush.SetColor(if v.pin_pressed { &p.button_pressed } else { &p.button_hover });
+                rt.FillRoundedRectangle(&button, brush);
+            }
+            if let Some(icon) = &f.icon {
+                let color = match (v.pin_hot, v.pin_pressed, v.front) {
+                    (true, false, _) => p.text_primary,
+                    (true, true, _) | (false, _, true) => p.text_secondary,
+                    (false, _, false) => p.text_tertiary,
+                };
+                brush.SetColor(&color);
+                let glyph = if v.front { PIN_PINNED } else { PIN_UNPINNED };
+                self.pin(rt, brush, icon, glyph)?;
+            }
         }
 
         // Ligne 2 : utilisation (valeur phare) et température
@@ -422,15 +450,16 @@ impl Renderer {
         rt: &ID2D1RenderTarget,
         brush: &ID2D1SolidColorBrush,
         icon: &IDWriteTextFormat,
+        glyph: &str,
     ) -> Result<()> {
-        let wide: Vec<u16> = PIN_GLYPH.encode_utf16().collect();
-        let width = PIN_BOX.right - PIN_BOX.left;
-        let height = PIN_BOX.bottom - PIN_BOX.top;
+        let wide: Vec<u16> = glyph.encode_utf16().collect();
+        let width = PIN_BUTTON.right - PIN_BUTTON.left;
+        let height = PIN_BUTTON.bottom - PIN_BUTTON.top;
         let layout = self.write.CreateTextLayout(&wide, icon, width, height)?;
         layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
         layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
         rt.DrawTextLayout(
-            point(PIN_BOX.left, PIN_BOX.top),
+            point(PIN_BUTTON.left, PIN_BUTTON.top),
             &layout,
             brush,
             D2D1_DRAW_TEXT_OPTIONS_NONE,
