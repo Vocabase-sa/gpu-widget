@@ -1,5 +1,7 @@
-# Fichiers locaux générés par le widget
-gpu_widget.json
-gpu_widget.json.tmp
-gpu_widget.log
-__pycache__/
+# Compilation
+/target
+
+# Fichiers locaux écrits par le widget à côté de l'exe
+gpu-widget.ini
+gpu-widget.ini.tmp
+gpu-widget.log
